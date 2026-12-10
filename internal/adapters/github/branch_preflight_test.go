@@ -6,7 +6,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -102,6 +104,52 @@ func TestVerifyBranchPush(t *testing.T) {
 	})
 }
 
+func TestBranchPreflightReportsGitHubRateLimitReset(t *testing.T) {
+	e, intent := stagedTestIntent(t)
+	app := AppInstallationTarget{SchemaVersion: contracts.Version, AppID: 87, InstallationID: 88, AccountID: 142}
+	reset := observedTime.Add(22 * time.Minute)
+	var reads atomic.Int32
+	peer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reads.Add(1)
+		if r.Method != http.MethodGet || r.URL.Path != testRepo || r.Header.Get("Authorization") != "" {
+			t.Errorf("unexpected preflight request for %s", r.URL.Path)
+		}
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(peer.Close)
+
+	err := verifyBranchPush(t.Context(), e, intent.Target, app, "sha1",
+		peer.Client(), peer.URL, func() time.Time { return observedTime })
+	coded, ok := errors.AsType[*contracts.Error](err)
+	if !ok || coded.Code != contracts.CodeUnknown ||
+		!strings.Contains(coded.Message, "branch-reconcile at or after "+reset.Format(time.RFC3339)) {
+		t.Fatalf("preflight returned %v, want a retry time of %s", err, reset)
+	}
+	if reads.Load() != 1 {
+		t.Fatalf("rate-limited preflight made %d requests, want 1", reads.Load())
+	}
+}
+
+func TestBranchPreflightPreservesFractionalRetryAfter(t *testing.T) {
+	e, intent := stagedTestIntent(t)
+	app := AppInstallationTarget{SchemaVersion: contracts.Version, AppID: 87, InstallationID: 88, AccountID: 142}
+	now := observedTime.Add(850 * time.Millisecond)
+	peer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "2")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(peer.Close)
+	err := verifyBranchPush(t.Context(), e, intent.Target, app, "sha1",
+		peer.Client(), peer.URL, func() time.Time { return now })
+	coded, ok := errors.AsType[*contracts.Error](err)
+	want := now.Add(2 * time.Second).Format(time.RFC3339Nano)
+	if !ok || coded.Code != contracts.CodeUnknown || !strings.Contains(coded.Message, "branch-reconcile at or after "+want) {
+		t.Fatalf("preflight returned %v, want precise retry time %s", err, want)
+	}
+}
+
 func TestVerifyBranchPushRefsSkipsImmutableObjects(t *testing.T) {
 	e, intent := stagedTestIntent(t)
 	app := AppInstallationTarget{SchemaVersion: contracts.Version, AccountID: 142}
@@ -112,7 +160,7 @@ func TestVerifyBranchPushRefsSkipsImmutableObjects(t *testing.T) {
 		}
 	}
 	peer := branchReadFixture(t, replies, false)
-	if err := verifyBranchPushRefs(context.Background(), e, intent.Target, app, "sha1", peer.Client(), peer.URL, func() time.Time { return observedTime }); err != nil {
+	if err := verifyBranchPushRefs(context.Background(), e, intent.Target, app, "sha1", peer.Client(), peer.URL, func() time.Time { return observedTime }, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -165,6 +213,72 @@ func TestObserveBranchPush(t *testing.T) {
 				t.Fatalf("observed refs %+v, expected base=%s head=%s", got.Branches, tc.base, tc.head)
 			}
 		})
+	}
+}
+
+func TestObserveBranchPushRetainsEarlierRateLimitDeadline(t *testing.T) {
+	e, intent := stagedTestIntent(t)
+	app := AppInstallationTarget{SchemaVersion: contracts.Version, AccountID: 142}
+	replies := branchPushTestReplies()
+	peer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" {
+			t.Errorf("unexpected branch observation request %s %s", r.Method, r.URL.Path)
+		}
+		switch r.URL.RequestURI() {
+		case fixtureExactBase:
+			w.Header().Set("Retry-After", "120")
+			w.WriteHeader(http.StatusTooManyRequests)
+		case fixtureExactHead:
+			w.WriteHeader(http.StatusTooManyRequests)
+		default:
+			reply, ok := replies[r.URL.RequestURI()]
+			if !ok {
+				t.Errorf("unexpected branch observation path %s", r.URL.RequestURI())
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if reply.code != 0 {
+				w.WriteHeader(reply.code)
+			}
+			_, _ = w.Write([]byte(reply.body))
+		}
+	}))
+	t.Cleanup(peer.Close)
+	got, err := observeBranchPush(t.Context(), e, intent.Target, app, peer.Client(), peer.URL,
+		func() time.Time { return observedTime })
+	if err != nil || got.State != "unconfirmed" || !got.RetryAt.Equal(observedTime.Add(2*time.Minute)) {
+		t.Fatalf("later bare rate limit erased earlier retry deadline: %+v, %v", got, err)
+	}
+}
+
+func TestObserveBranchPushDoesNotExtendElapsedRetryAfter(t *testing.T) {
+	e, intent := stagedTestIntent(t)
+	app := AppInstallationTarget{SchemaVersion: contracts.Version, AccountID: 142}
+	replies := branchPushTestReplies()
+	var elapsed atomic.Int64
+	peer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.RequestURI() {
+		case fixtureExactBase:
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(http.StatusTooManyRequests)
+		case fixtureExactHead:
+			elapsed.Store(3)
+			w.WriteHeader(http.StatusTooManyRequests)
+		default:
+			reply, ok := replies[r.URL.RequestURI()]
+			if !ok {
+				t.Errorf("unexpected branch observation path %s", r.URL.RequestURI())
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write([]byte(reply.body))
+		}
+	}))
+	t.Cleanup(peer.Close)
+	now := func() time.Time { return observedTime.Add(time.Duration(elapsed.Load()) * time.Second) }
+	got, err := observeBranchPush(t.Context(), e, intent.Target, app, peer.Client(), peer.URL, now)
+	if err != nil || got.State != "unconfirmed" || !got.RetryAt.IsZero() {
+		t.Fatalf("elapsed Retry-After was extended by later reads: %+v, %v", got, err)
 	}
 }
 

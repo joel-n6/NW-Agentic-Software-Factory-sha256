@@ -9,10 +9,12 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/joel-n6/NW-Agentic-Software-Factory/internal/adapters/broker"
+	"github.com/joel-n6/NW-Agentic-Software-Factory/internal/adapters/github"
 	"github.com/joel-n6/NW-Agentic-Software-Factory/internal/candidate"
 	factorycontext "github.com/joel-n6/NW-Agentic-Software-Factory/internal/context"
 	"github.com/joel-n6/NW-Agentic-Software-Factory/internal/contracts"
@@ -30,6 +32,11 @@ const (
 )
 
 var credentialStatusLookup = broker.CredentialStatus
+
+var outputSignalGuard struct {
+	sync.Mutex
+	active int
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -69,22 +76,116 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		encoder.SetIndent("", "  ")
 		if proof, ok := result.(candidate.ReviewedMergeProof); ok {
 			err = writeReviewedMergeProof(ctx, encoder, proof)
+		} else if receipt, ok := result.(github.BranchCreation); ok {
+			if writeErr := writeBranchReceipt(stdout, receipt); writeErr != nil {
+				return writeBranchCommandFailure(writeErr, receipt, true, stderr)
+			}
 		} else {
 			err = encoder.Encode(result)
 		}
 	}
 	if err != nil {
-		var coded *contracts.Error
-		if !errors.As(err, &coded) {
-			coded = &contracts.Error{Code: "error", Message: err.Error()}
-		}
-		_ = json.NewEncoder(stderr).Encode(struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		}{coded.Code, coded.Message})
-		return 1
+		return reportCommandFailure(args[0], result, err, stdout, stderr)
 	}
 	return 0
+}
+
+func reportCommandFailure(command string, result any, failure error, stdout, stderr io.Writer) int {
+	if command == "branch-create" {
+		if receipt, ok := result.(github.BranchCreation); ok &&
+			(receipt.Reason == "public_recheck_rate_limited" || !receipt.RetryAt.IsZero() ||
+				(receipt.AppScope != nil && receipt.AppScope.RevocationStatus == "unconfirmed")) {
+			if err := writeBranchReceipt(stdout, receipt); err != nil {
+				return writeBranchCommandFailure(failure, receipt, true, stderr)
+			}
+			return writeBranchCommandFailure(failure, receipt, false, stderr)
+		}
+	}
+	return writeCommandFailure(failure, result, false, stderr)
+}
+
+func writeBranchReceipt(stdout io.Writer, receipt github.BranchCreation) error {
+	// A closed or stalled stdout pipe must not suppress the cleanup diagnostic.
+	data, err := json.MarshalIndent(receipt, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	return writeBoundedOutput(stdout, data)
+}
+
+func writeBoundedOutput(output io.Writer, data []byte) error {
+	outputSignalGuard.Lock()
+	if outputSignalGuard.active == 0 {
+		signal.Ignore(syscall.SIGPIPE)
+	}
+	outputSignalGuard.active++
+	outputSignalGuard.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		defer func() {
+			outputSignalGuard.Lock()
+			outputSignalGuard.active--
+			if outputSignalGuard.active == 0 {
+				signal.Reset(syscall.SIGPIPE)
+			}
+			outputSignalGuard.Unlock()
+		}()
+		count, writeErr := output.Write(data)
+		if writeErr == nil && count != len(data) {
+			writeErr = io.ErrShortWrite
+		}
+		done <- writeErr
+	}()
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		// The CLI exits after reporting this failure. A blocked writer cannot be
+		// canceled, so keep SIGPIPE ignored until that write ends or the CLI exits.
+		return errors.New("output write timed out")
+	}
+}
+
+func writeCommandFailure(failure error, result any, receiptWriteFailed bool, stderr io.Writer) int {
+	return writeCommandFailureWithBound(failure, result, receiptWriteFailed, false, stderr)
+}
+
+func writeBranchCommandFailure(failure error, result any, receiptWriteFailed bool, stderr io.Writer) int {
+	return writeCommandFailureWithBound(failure, result, receiptWriteFailed, true, stderr)
+}
+
+func writeCommandFailureWithBound(failure error, result any, receiptWriteFailed, bound bool, stderr io.Writer) int {
+	var coded *contracts.Error
+	if !errors.As(failure, &coded) {
+		coded = &contracts.Error{Code: "error", Message: failure.Error()}
+	}
+	message := coded.Message
+	if receiptWriteFailed {
+		message += "; branch retry receipt delivery to stdout is unconfirmed"
+	}
+	if receipt, ok := result.(github.BranchCreation); ok && receipt.AppScope != nil &&
+		receipt.AppScope.RevocationStatus == "unconfirmed" {
+		message += "; App token revocation is unconfirmed"
+		if receipt.AppScope.ExpiresAt != nil {
+			message += "; token expires at " + receipt.AppScope.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+	}
+	encoded, encodeErr := json.Marshal(struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}{coded.Code, message})
+	if encodeErr == nil {
+		encoded = append(encoded, '\n')
+		if bound {
+			_ = writeBoundedOutput(stderr, encoded)
+		} else {
+			_, _ = stderr.Write(encoded)
+		}
+	}
+	return 1
 }
 
 func execute(ctx context.Context, args []string, help io.Writer) (any, error) {

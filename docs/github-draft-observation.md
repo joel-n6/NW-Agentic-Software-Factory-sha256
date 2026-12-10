@@ -345,6 +345,27 @@ policy review. Choose a fresh name under `factory-fixture/`. GitHub must allow
 creation and restrict updates and deletion for that name, with the publisher
 outside the bypass list. Keep control of both refs during the operation.
 
+Check the anonymous GitHub REST quota before issuing a short write approval.
+From the publication host, use an unauthenticated `GET /rate_limit` and
+inspect `resources.core.remaining` and `resources.core.reset`. The publisher
+uses anonymous reads for independent public verification. In the successful
+local TLS scenarios for revision `5c0e68a`, branch creation used 27 anonymous
+requests per repository, including public readback. Both branch creations
+and both push workflow receipts used 64 requests against a quota of 60.
+Plan to collect some receipts in the next quota window. App scope verification,
+public branch readback, and branch creation with a limited post-mint recheck
+include a `retry_at` field when an anonymous read supplies a usable reset time.
+Push workflow observation reports `access_or_rate_limit` without a retry time.
+The furthest known deadline survives later responses without a hint and
+an unconfirmed token revocation. If the post-mint check is rate-limited,
+`branch-create` writes the structured receipt to stdout and still exits
+unsuccessfully, including when token revocation is unconfirmed. Other blocked
+outcomes may carry a receipt without a nonzero exit; inspect its state and
+reason. When stdout is
+closed, stderr reports that the receipt was lost. A retry time is for observation.
+Reconcile the exact branch and inspect the durable journal before deciding
+whether a fresh write approval is needed.
+
 Prepare the same intent and approval fields described in the [draft
 procedure below](#create-one-draft-from-an-operator-staged-candidate). For the
 branch approval add `"effect": "push"` before reviewing and pinning its exact
@@ -535,6 +556,10 @@ also needs an exact PR association. A check attributed to a generated merge
 commit needs independent confirmation of that SHA from the matching open PR.
 Missing evidence, a superseded attempt or a different check producer prevents
 success. A skipped job is inconclusive even when the overall workflow passed.
+When public GitHub throttles readback and supplies a usable retry deadline,
+the receipt includes `retry_at` in UTC. Retry this read-only command against
+the same run, attempt and candidate after that time. A rate-limited
+observation leaves the existing branch and draft untouched.
 
 These receipts record GitHub's reported event, job and runner metadata at
 readback. Use `draft-observe` to check the current draft and refs. Keep the
